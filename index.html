@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compteur de débit</title>
+<style>
+  :root { --bg:#fff; --card:#f4f5f7; --text:#1a1a1a; --muted:#6b7280; --accent:#2563eb; --line:#e5e7eb; --stop:#dc2626; --ok:#16a34a; --ko:#dc2626; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111318; --card:#1c1f27; --text:#f3f4f6; --muted:#9ca3af; --accent:#60a5fa; --line:#2d313c; --stop:#f87171; --ok:#4ade80; --ko:#f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,"Segoe UI",sans-serif; padding:16px; }
+  .card { background:var(--card); border-radius:16px; padding:28px; width:100%; max-width:460px; text-align:center; }
+  h1 { font-size:1.25rem; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:.9rem; margin-bottom:18px; }
+  .value { font-size:3.2rem; font-weight:700; line-height:1.1; }
+  .unit { color:var(--muted); }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--muted); margin-right:6px; }
+  .dot.on { background:#16a34a; animation:pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity:.3; } }
+  canvas { width:100%; height:110px; margin:14px 0 8px; display:block; }
+  .badge { display:inline-block; padding:6px 16px; border-radius:99px; font-weight:700; color:#fff;
+           background:var(--muted); margin:6px 0 4px; transition:background .3s; }
+  .c0 { background:#991b1b; } .c1 { background:#dc2626; } .c2 { background:#d97706; }
+  .c3 { background:#a16207; } .c4 { background:#16a34a; } .c5 { background:#15803d; }
+  .verdict { font-weight:600; margin:8px 0 4px; min-height:1.4em; }
+  .verdict small { display:block; font-weight:400; color:var(--muted); margin-top:4px; font-size:.85rem; }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:16px 0 8px; }
+  .stat { background:var(--bg); border-radius:10px; padding:10px 6px; }
+  .stat b { display:block; font-size:1.05rem; }
+  .stat span { color:var(--muted); font-size:.75rem; }
+  .usages { text-align:left; margin:14px 0 0; font-size:.9rem; }
+  .usages div { display:flex; justify-content:space-between; padding:6px 4px; border-bottom:1px solid var(--line); }
+  .usages div:last-child { border-bottom:0; }
+  .oui { color:var(--ok); font-weight:600; } .non { color:var(--ko); font-weight:600; }
+  .detail { color:var(--muted); font-size:.85rem; min-height:1.2em; margin-top:10px; }
+  .buttons { display:flex; gap:10px; justify-content:center; margin-top:16px; flex-wrap:wrap; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:10px; padding:12px 20px; font-size:1rem; cursor:pointer; }
+  button.stop { background:var(--stop); }
+  button:disabled { opacity:.5; cursor:default; }
+  .note { color:var(--muted); font-size:.75rem; margin-top:16px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Compteur de débit</h1>
+  <div class="sub"><span class="dot" id="dot"></span><span id="state">Au repos</span></div>
+
+  <div><span class="value" id="value">--</span> <span class="unit">Mbit/s</span></div>
+  <canvas id="graph" width="400" height="110"></canvas>
+
+  <div class="badge" id="badge">En attente</div>
+  <div class="verdict" id="verdict">Choisis un mode</div>
+
+  <div class="stats">
+    <div class="stat"><b id="lat">--</b><span>Latence</span></div>
+    <div class="stat"><b id="jit">--</b><span>Gigue</span></div>
+    <div class="stat"><b id="stab">--</b><span>Stabilité</span></div>
+  </div>
+
+  <div class="usages" id="usages"></div>
+  <div class="detail" id="detail"></div>
+
+  <div class="buttons">
+    <button id="btnTest">Test (3 mesures)</button>
+    <button id="btnLive">Direct</button>
+  </div>
+  <div class="note">Estimation approximative du téléchargement uniquement (pas de l'envoi). Chaque mesure télécharge environ 0,7 Mo : arrête le direct si tu as peu de data.</div>
+</div>
+
+<script>
+  // ---------- Réglages ----------
+  const TEST_URL = "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js";
+  const NB_MESURES_TEST = 3;
+  const PAUSE_MS = 1000;
+  const MAX_POINTS = 30;
+  const FENETRE = 5;
+
+  // Paliers de débit (Mbit/s). "lente" = vrai pour les paliers qui gênent l'usage courant.
+  const PALIERS = [
+    { max: 1,        nom: "Extrêmement lent", lente: true  },
+    { max: 3,        nom: "Très lent",        lente: true  },
+    { max: 8,        nom: "Lent",             lente: true  },
+    { max: 25,       nom: "Moyen",            lente: false },
+    { max: 100,      nom: "Rapide",           lente: false },
+    { max: Infinity, nom: "Très rapide",      lente: false }
+  ];
+
+  // ---------- Outils ----------
+  const $ = (id) => document.getElementById(id);
+  const canvas = $("graph");
+  const ctx = canvas.getContext("2d");
+  let mode = null;            // null | "test" | "live"
+  let debits = [];            // Mbit/s
+  let latences = [];          // ms
+
+  const moyenne = (t) => t.reduce((a, b) => a + b, 0) / t.length;
+  const couleur = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+  function palier(mbps) {
+    const i = PALIERS.findIndex((p) => mbps < p.max);
+    return { i, ...PALIERS[i] };
+  }
+
+  function dessiner() {
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = couleur("--line");
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 3; i++) {
+      const y = (h - 10) * i / 3 + 5;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+    if (debits.length < 2) return;
+    const max = Math.max(...debits) * 1.15 || 1;
+    ctx.strokeStyle = couleur("--accent");
+    ctx.lineWidth = 2.5;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    debits.forEach((v, i) => {
+      const x = (i / (MAX_POINTS - 1)) * w;
+      const y = h - 5 - (v / max) * (h - 10);
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  function typeReseau() {
+    const c = navigator.connection;
+    return c && c.effectiveType ? " · type : " + c.effectiveType : "";
+  }
+
+  async function mesurerLatence() {
+    const t0 = performance.now();
+    await fetch(TEST_URL + "?l=" + Date.now() + Math.random(), { method: "HEAD", cache: "no-store" });
+    return performance.now() - t0;
+  }
+
+  async function mesurerDebit() {
+    const t0 = performance.now();
+    const rep = await fetch(TEST_URL + "?t=" + Date.now() + Math.random(), { cache: "no-store" });
+    const buf = await rep.arrayBuffer();
+    const secondes = (performance.now() - t0) / 1000;
+    return { mbps: (buf.byteLength * 8) / secondes / 1e6, ms: Math.round(secondes * 1000) };
+  }
+
+  // ---------- Analyse précise ----------
+  function analyser() {
+    const recentsD = debits.slice(-FENETRE);
+    const recentsL = latences.slice(-10);
+    const m = moyenne(recentsD);
+    const lat = recentsL.length ? moyenne(recentsL) : null;
+
+    // Gigue : écart moyen entre deux latences successives
+    let gigue = null;
+    if (recentsL.length >= 2) {
+      let s = 0;
+      for (let i = 1; i < recentsL.length; i++) s += Math.abs(recentsL[i] - recentsL[i - 1]);
+      gigue = s / (recentsL.length - 1);
+    }
+
+    // Stabilité du débit : variation relative (écart-type / moyenne)
+    let cv = null;
+    if (recentsD.length >= 3) {
+      const ecart = Math.sqrt(moyenne(recentsD.map((x) => (x - m) ** 2)));
+      cv = ecart / m;
+    }
+    return { m, lat, gigue, cv };
+  }
+
+  function afficher() {
+    const { m, lat, gigue, cv } = analyser();
+    const p = palier(m);
+
+    $("value").textContent = m.toFixed(1);
+    const b = $("badge");
+    b.className = "badge c" + p.i;
+    b.textContent = p.nom;
+
+    // Verdict clair : lente ou pas, puis les nuances
+    let phrase = p.lente ? "Connexion lente" : "Connexion pas lente";
+    let nuances = [];
+    if (lat !== null && lat >= 200) nuances.push("latence élevée : tout réagit avec du retard");
+    else if (lat !== null && lat >= 100) nuances.push("latence moyenne");
+    if (cv !== null && cv > 0.35) nuances.push("débit instable, il varie beaucoup");
+    else if (cv !== null && cv > 0.15) nuances.push("débit un peu variable");
+    if (!p.lente && nuances.length === 0) nuances.push("stable et sans problème particulier");
+    $("verdict").innerHTML = phrase + "<small>" + nuances.join(" · ") + "</small>";
+
+    $("lat").textContent = lat === null ? "--" : Math.round(lat) + " ms";
+    $("jit").textContent = gigue === null ? "--" : Math.round(gigue) + " ms";
+    $("stab").textContent = cv === null ? "--" : (cv <= 0.15 ? "Stable" : cv <= 0.35 ? "Variable" : "Instable");
+
+    // Usages possibles
+    const latOk = (max) => lat === null || lat < max;
+    const usages = [
+      ["Navigation web",        m >= 2],
+      ["Vidéo HD (1080p)",      m >= 5],
+      ["Vidéo 4K",              m >= 25],
+      ["Visioconférence",       m >= 3 && latOk(200)],
+      ["Jeux en ligne",         m >= 3 && latOk(80)]
+    ];
+    $("usages").innerHTML = usages.map(([nom, ok]) =>
+      "<div><span>" + nom + "</span><span class='" + (ok ? "oui" : "non") + "'>" + (ok ? "✓ OK" : "✗ Difficile") + "</span></div>"
+    ).join("");
+
+    dessiner();
+  }
+
+  function reinitialiser() {
+    debits = []; latences = [];
+    $("value").textContent = "--";
+    $("badge").className = "badge";
+    $("badge").textContent = "En attente";
+    $("verdict").textContent = "Mesure en cours…";
+    $("lat").textContent = $("jit").textContent = $("stab").textContent = "--";
+    $("usages").innerHTML = "";
+    $("detail").textContent = "";
+    dessiner();
+  }
+
+  function etatBoutons() {
+    const btnTest = $("btnTest"), btnLive = $("btnLive");
+    $("dot").classList.toggle("on", mode !== null);
+    if (mode === "test") {
+      btnTest.disabled = true; btnLive.disabled = true;
+      $("state").textContent = "Test en cours";
+    } else if (mode === "live") {
+      btnTest.disabled = true; btnLive.disabled = false;
+      btnLive.textContent = "Arrêter"; btnLive.classList.add("stop");
+      $("state").textContent = "Mesure en direct";
+    } else {
+      btnTest.disabled = false; btnLive.disabled = false;
+      btnLive.textContent = "Direct"; btnLive.classList.remove("stop");
+      $("state").textContent = "Au repos";
+    }
+  }
+
+  function ajouter(mbps, lat) {
+    debits.push(mbps);
+    if (debits.length > MAX_POINTS) debits.shift();
+    if (lat !== null) { latences.push(lat); if (latences.length > MAX_POINTS) latences.shift(); }
+  }
+
+  // ---------- Mode Test ----------
+  async function lancerTest() {
+    mode = "test";
+    reinitialiser();
+    etatBoutons();
+    try {
+      for (let i = 0; i < NB_MESURES_TEST; i++) {
+        const lat = await mesurerLatence();
+        const { mbps } = await mesurerDebit();
+        ajouter(mbps, lat);
+        afficher();
+      }
+      $("detail").textContent = "Moyenne de " + NB_MESURES_TEST + " mesures" + typeReseau();
+    } catch (e) {
+      $("verdict").textContent = "Impossible de faire la mesure.";
+      $("detail").textContent = "Vérifie ta connexion et réessaie.";
+    }
+    mode = null;
+    etatBoutons();
+  }
+
+  // ---------- Mode Direct ----------
+  async function boucleDirect() {
+    while (mode === "live") {
+      try {
+        const lat = await mesurerLatence();
+        const { mbps, ms } = await mesurerDebit();
+        if (mode !== "live") break;
+        ajouter(mbps, lat);
+        afficher();
+        $("detail").textContent = "Dernière mesure : " + mbps.toFixed(1) + " Mbit/s (" + ms + " ms)" + typeReseau();
+      } catch (e) {
+        $("verdict").textContent = "Mesure impossible";
+        $("detail").textContent = "Connexion coupée ou fichier de test inaccessible. Nouvel essai…";
+      }
+      await new Promise((r) => setTimeout(r, PAUSE_MS));
+    }
+  }
+
+  function basculerDirect() {
+    if (mode === "live") { mode = null; etatBoutons(); return; }
+    mode = "live";
+    reinitialiser();
+    etatBoutons();
+    boucleDirect();
+  }
+
+  $("btnTest").addEventListener("click", lancerTest);
+  $("btnLive").addEventListener("click", basculerDirect);
+  if (navigator.connection) {
+    navigator.connection.addEventListener("change", () => {
+      if (mode === "live") $("detail").textContent = "Le réseau a changé, nouvelle mesure en cours…";
+    });
+  }
+  dessiner();
+</script>
+</body>
+</html>
